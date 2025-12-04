@@ -1,10 +1,11 @@
 import "./style.css";
 import { Chip8 } from "./chip8.js";
-import { Gameboy } from "gameboy-emulator"; // NEW
+import { Gameboy } from "gameboy-emulator";
+import { supabase } from "./supabaseClient";
 
 function setupEmulator() {
   const app = document.querySelector("#app");
-  
+
   app.innerHTML = `
     <header>
       <h1>WEB RETRO EMU</h1>
@@ -69,10 +70,11 @@ function setupEmulator() {
                 <div class="controls-row">
                   <label for="scale-select">Screen size:</label>
                   <select id="scale-select">
-                    <option value="6">Small</option>
-                    <option value="8">Medium</option>
-                    <option value="10" selected>Large</option>
-                    <option value="12">XL</option>
+                    <option value="auto" selected>Auto (fit)</option>
+                    <option value="1">1x</option>
+                    <option value="2">2x</option>
+                    <option value="3">3x</option>
+                    <option value="4">4x</option>
                   </select>
                 </div>
                 <div class="controls-row">
@@ -93,7 +95,7 @@ function setupEmulator() {
                 </div>
               </div>
 
-              <!-- Emulation options -->
+              <!-- Emulation options + account + GB saves -->
               <div>
                 <div class="controls-row">
                   <label for="speed-select">Emulation speed:</label>
@@ -120,6 +122,31 @@ function setupEmulator() {
                   <button id="btn-save-state" class="secondary">Save state</button>
                   <button id="btn-load-state" class="secondary">Load state</button>
                 </div>
+
+                <!-- Cloud account -->
+                <div class="controls-row auth-row">
+                  <label for="auth-username">Email:</label>
+                  <input id="auth-username" type="text" placeholder="email" autocomplete="email">
+                </div>
+                <div class="controls-row auth-row">
+                  <label for="auth-password">Pass:</label>
+                  <input id="auth-password" type="password" placeholder="password" autocomplete="current-password">
+                </div>
+                <div class="controls-row auth-row">
+                  <button id="btn-register" class="secondary">Register</button>
+                  <button id="btn-login" class="secondary">Login</button>
+                  <button id="btn-logout" class="secondary">Logout</button>
+                </div>
+                <div class="controls-row">
+                  <span id="current-user-display" class="pill small-pill">guest (local)</span>
+                </div>
+
+                <!-- GB saves -->
+                <div class="controls-row gb-only" id="gb-save-row">
+                  <button id="btn-gb-export" class="secondary">Export GB save</button>
+                  <button id="btn-gb-import" class="secondary">Import GB save</button>
+                  <input type="file" id="gb-import-input" accept=".sav,.bin" style="display:none;">
+                </div>
               </div>
             </div>
 
@@ -127,12 +154,13 @@ function setupEmulator() {
               FPS: ~60 | Cycles/frame: 10 | Gamepad: waiting…
             </div>
             <div class="note" id="gb-note" style="display:none;">
-              Game Boy mode uses the <code>gameboy-emulator</code> core (full video, audio,
-              keyboard & gamepad).<br/>
+              <strong>Game Boy mode</strong> uses the <code>gameboy-emulator</code> core
+              (video, audio, keyboard &amp; gamepad).<br/>
               <strong>Keyboard:</strong> Arrows, A/B, Enter = Start, Right Ctrl = Select.<br/>
               <strong>Gamepad:</strong> D-Pad/left stick + AB buttons (per default mapping).<br/>
-              In-game saves are automatically persisted per cartridge title.
-              Save/Load buttons here are CHIP-8 only for now.
+              <strong>Saves:</strong> In-game saves (SRAM) and CHIP-8 save states are stored
+              per <em>cloud account</em> (Supabase) when logged in, or locally as guest.
+              You can also export/import <code>.sav</code> files.
             </div>
           </div>
         </section>
@@ -140,8 +168,9 @@ function setupEmulator() {
     </main>
 
     <footer>
-      CHIP-8 core is built-in (with shaders, save states, sound & gamepad).
-      Game Boy core is provided by <code>gameboy-emulator</code> with full audio and in-game saves.
+      CHIP-8 core is built-in (with shaders, per-user save states, sound &amp; gamepad).
+      Game Boy core is provided by <code>gameboy-emulator</code> with audio, in-game saves,
+      cloud persistence (Supabase) and save export/import.
     </footer>
   `;
 
@@ -171,7 +200,20 @@ function setupEmulator() {
   const gbNote = document.getElementById("gb-note");
   const kbdHint = document.getElementById("kbd-hint");
   const btnFullscreen = document.getElementById("btn-fullscreen");
+  const gbSaveRow = document.getElementById("gb-save-row");
+  const btnGbExport = document.getElementById("btn-gb-export");
+  const btnGbImport = document.getElementById("btn-gb-import");
+  const gbImportInput = document.getElementById("gb-import-input");
 
+  // Auth DOM
+  const authUsernameInput = document.getElementById("auth-username");
+  const authPasswordInput = document.getElementById("auth-password");
+  const btnRegister = document.getElementById("btn-register");
+  const btnLogin = document.getElementById("btn-login");
+  const btnLogout = document.getElementById("btn-logout");
+  const currentUserDisplay = document.getElementById("current-user-display");
+
+  // Fullscreen toggle
   btnFullscreen.addEventListener("click", () => {
     const wrapper = screenWrapper;
     if (!document.fullscreenElement) {
@@ -180,6 +222,7 @@ function setupEmulator() {
       if (document.exitFullscreen) document.exitFullscreen();
     }
   });
+
   // ============================
   // GLOBAL EMU STATE
   // ============================
@@ -190,6 +233,9 @@ function setupEmulator() {
   let gbHasRom = false;     // ROM loaded?
   let gbAudioEnabled = false;
 
+  let lastGbRomBuffer = null;
+  let lastGbRomFilename = "";
+
   let fgColor = fgColorInput.value;
   let bgColor = bgColorInput.value;
 
@@ -198,7 +244,14 @@ function setupEmulator() {
   let lastTime = performance.now();
   let lastTimerUpdate = performance.now();
 
-  const STATE_KEY = "webemu-save-states-v1";
+  // Per-user save states root
+  const STATE_KEY = "webemu-save-states-v2";
+
+  // Local "current user" (cloud or guest)
+  const CURRENT_USER_KEY = "webemu-current-user-v1";
+  let currentUser = "guest"; // email if logged in, "guest" otherwise
+
+  const USE_CLOUD = !!supabase;
 
   // ============================
   // SOUND (CHIP-8)
@@ -239,6 +292,116 @@ function setupEmulator() {
   }
 
   // ============================
+  // AUTH HELPERS
+  // ============================
+  function updateCurrentUserDisplay() {
+    currentUserDisplay.textContent = `${currentUser}${USE_CLOUD && currentUser !== "guest" ? " (cloud)" : " (local)"}`;
+  }
+
+  async function onUserChanged() {
+    updateCurrentUserDisplay();
+    localStorage.setItem(CURRENT_USER_KEY, currentUser || "guest");
+
+    // If a GB ROM is loaded, reload it so SRAM for this user is applied
+    if (currentSystem === "gb" && lastGbRomBuffer) {
+      await createGbAndLoad(lastGbRomBuffer.slice(0), lastGbRomFilename);
+      const titleText = lastGbRomFilename || "GB ROM";
+      topStatus.textContent =
+        `Switched to user "${currentUser}". GB ROM reloaded with that user's save (if any) for "${titleText}".`;
+    } else {
+      topStatus.textContent = `Active user: "${currentUser}".`;
+    }
+  }
+
+  function loadAuth() {
+    // Start with whatever was last used locally
+    const saved = localStorage.getItem(CURRENT_USER_KEY);
+    currentUser = saved || "guest";
+    updateCurrentUserDisplay();
+
+    // If Supabase is configured, prefer the current Supabase session
+    if (supabase) {
+      supabase.auth.getSession()
+        .then(({ data }) => {
+          const session = data?.session;
+          if (session?.user?.email) {
+            currentUser = session.user.email;
+            onUserChanged();
+          }
+        })
+        .catch((err) => console.warn("Supabase session check failed:", err));
+    }
+  }
+
+  btnRegister.addEventListener("click", async () => {
+    const email = (authUsernameInput.value || "").trim();
+    const password = authPasswordInput.value || "";
+
+    if (!email || !password) {
+      topStatus.textContent = "Enter email and password to register.";
+      return;
+    }
+
+    if (supabase) {
+      const { data, error } = await supabase.auth.signUp({ email, password });
+      if (error) {
+        topStatus.textContent = `Register failed: ${error.message}`;
+        return;
+      }
+      currentUser = data.user?.email || email;
+      await onUserChanged();
+      topStatus.textContent = `Registered and logged in as "${currentUser}".`;
+    } else {
+      // Fallback: no cloud configured, just switch "user" locally
+      currentUser = email;
+      await onUserChanged();
+      topStatus.textContent = `Local user set to "${currentUser}" (no cloud backend configured).`;
+    }
+  });
+
+  btnLogin.addEventListener("click", async () => {
+    const email = (authUsernameInput.value || "").trim();
+    const password = authPasswordInput.value || "";
+
+    if (!email || !password) {
+      topStatus.textContent = "Enter email and password to login.";
+      return;
+    }
+
+    if (supabase) {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email,
+        password
+      });
+      if (error) {
+        topStatus.textContent = `Login failed: ${error.message}`;
+        return;
+      }
+      currentUser = data.user?.email || email;
+      await onUserChanged();
+      topStatus.textContent = `Logged in as "${currentUser}".`;
+    } else {
+      // Fallback: fake "login" when no cloud
+      currentUser = email;
+      await onUserChanged();
+      topStatus.textContent = `Local user set to "${currentUser}" (no cloud backend configured).`;
+    }
+  });
+
+  btnLogout.addEventListener("click", async () => {
+    if (supabase) {
+      try {
+        await supabase.auth.signOut();
+      } catch (e) {
+        console.warn("Supabase signOut failed:", e);
+      }
+    }
+    currentUser = "guest";
+    await onUserChanged();
+    topStatus.textContent = "Logged out. Using guest account.";
+  });
+
+  // ============================
   // GB SRAM helpers (in-game save)
   // ============================
   function arrayBufferToBase64(buffer) {
@@ -262,13 +425,14 @@ function setupEmulator() {
 
   function getGbSramKey() {
     if (!gb || !gb.cartridge || !gb.cartridge.title) return null;
-    return `gb-sram-${gb.cartridge.title}`;
+    const title = gb.cartridge.title;
+    const user = currentUser || "guest";
+    return `gb-sram-${user}-${title}`;
   }
 
   function attachGbSramPersistence() {
     if (!gb) return;
 
-    // When GB writes to SRAM (in-game save), persist it
     gb.setOnWriteToCartridgeRam(() => {
       const sram = gb.getCartridgeSaveRam();
       if (!sram) return;
@@ -276,18 +440,67 @@ function setupEmulator() {
       if (!key) return;
       const encoded = arrayBufferToBase64(sram);
       localStorage.setItem(key, encoded);
-      topStatus.textContent = `GB: SRAM saved for "${gb.cartridge.title}"`;
+      const title = gb.cartridge?.title || "Unknown";
+
+      // Cloud sync (fire-and-forget)
+      if (supabase && currentUser !== "guest") {
+        (async () => {
+          try {
+            await supabase
+              .from("gb_saves")
+              .upsert(
+                {
+                  user_key: currentUser,
+                  game_title: title,
+                  sram_base64: encoded
+                },
+                { onConflict: "user_key,game_title" }
+              );
+          } catch (e) {
+            console.warn("Cloud GB save upsert failed:", e);
+          }
+        })();
+      }
+
+      topStatus.textContent = `GB: SRAM saved for "${title}" (user "${currentUser}")`;
     });
   }
 
   async function loadGbSramIfPresent() {
+    if (!gb || !gb.cartridge) return;
+    const title = gb.cartridge.title;
+    const userKey = currentUser || "guest";
+
+    // Try cloud first
+    if (supabase && userKey !== "guest") {
+      try {
+        const { data, error } = await supabase
+          .from("gb_saves")
+          .select("sram_base64")
+          .eq("user_key", userKey)
+          .eq("game_title", title);
+
+        if (!error && data && data.length > 0 && data[0].sram_base64) {
+          const bufCloud = base64ToArrayBuffer(data[0].sram_base64);
+          gb.setCartridgeSaveRam(bufCloud);
+          topStatus.textContent =
+            `GB: SRAM loaded from cloud for "${title}" (user "${userKey}")`;
+          return;
+        }
+      } catch (e) {
+        console.warn("Cloud SRAM load failed, falling back to local.", e);
+      }
+    }
+
+    // Local fallback
     const key = getGbSramKey();
     if (!key) return;
     const encoded = localStorage.getItem(key);
     if (!encoded) return;
     const buf = base64ToArrayBuffer(encoded);
     gb.setCartridgeSaveRam(buf);
-    topStatus.textContent = `GB: SRAM loaded for "${gb.cartridge.title}"`;
+    topStatus.textContent =
+      `GB: SRAM loaded locally for "${title}" (user "${userKey}")`;
   }
 
   // ============================
@@ -302,25 +515,35 @@ function setupEmulator() {
   }
 
   function applyScale() {
-    const scale = parseInt(scaleSelect.value, 10);
+    const value = scaleSelect.value;
+    const wrapperRect = screenWrapper.getBoundingClientRect();
 
+    let baseW, baseH;
     if (currentSystem === "chip8") {
-      // Logical resolution fixed, scale with CSS
-      const baseW = chip8.displayWidth;
-      const baseH = chip8.displayHeight;
-      canvas.width = baseW;
-      canvas.height = baseH;
-      canvas.style.width = baseW * scale + "px";
-      canvas.style.height = baseH * scale + "px";
+      baseW = chip8.displayWidth;
+      baseH = chip8.displayHeight;
     } else {
-      // Game Boy: 160x144, scale with CSS
-      const baseW = 160;
-      const baseH = 144;
-      canvas.width = baseW;
-      canvas.height = baseH;
-      canvas.style.width = baseW * scale + "px";
-      canvas.style.height = baseH * scale + "px";
+      baseW = 160;
+      baseH = 144;
     }
+
+    // Decide integer scale
+    let scale;
+    if (value === "auto") {
+      const maxW = wrapperRect.width || baseW;
+      const maxH = wrapperRect.height || baseH;
+      const scaleW = Math.floor(maxW / baseW);
+      const scaleH = Math.floor(maxH / baseH);
+      scale = Math.max(1, Math.min(scaleW || 1, scaleH || 1));
+    } else {
+      scale = parseInt(value, 10) || 1;
+    }
+
+    // Logical resolution stays fixed, scale via CSS
+    canvas.width = baseW;
+    canvas.height = baseH;
+    canvas.style.width = baseW * scale + "px";
+    canvas.style.height = baseH * scale + "px";
 
     drawCurrentFrame();
   }
@@ -372,7 +595,7 @@ function setupEmulator() {
     if (currentSystem === "chip8") {
       drawChip8();
     }
-    // GB draws itself via onFrameFinished; nothing to do here.
+    // GB draws itself via onFrameFinished
   }
 
   // ============================
@@ -438,7 +661,7 @@ function setupEmulator() {
         chip8.cycle();
       }
     } else if (currentSystem === "gb" && gb && gbHasRom) {
-      // GB core runs its own internal loop; we just keep status updated
+      // GB core handles its own stepping; we just keep status updated.
     }
 
     updateTimers();
@@ -472,9 +695,12 @@ function setupEmulator() {
       chip8.paused = false;
     } else if (currentSystem === "gb") {
       if (gb && gbHasRom && !gbAudioEnabled) {
-        // enable GB audio on user gesture
-        gb.apu.enableSound();
-        gbAudioEnabled = true;
+        try {
+          gb.apu.enableSound();
+          gbAudioEnabled = true;
+        } catch (err) {
+          console.warn("GB audio may require HTTPS + COOP/COEP headers.", err);
+        }
       }
       // GB's run() is called when ROM is loaded
     }
@@ -492,7 +718,6 @@ function setupEmulator() {
     if (currentSystem === "chip8") {
       chip8.paused = true;
     } else if (currentSystem === "gb") {
-      // No clean pause API for this GB core; we just mute audio.
       if (gb) {
         gb.apu.disableSound();
         gbAudioEnabled = false;
@@ -528,34 +753,141 @@ function setupEmulator() {
   }
 
   // ============================
-  // SAVE STATES (CHIP-8 only)
+  // SAVE STATES (CHIP-8, PER-USER)
   // ============================
-  function getAllStates() {
+  function getRootStatesLocal() {
     try {
       const raw = localStorage.getItem(STATE_KEY);
-      if (!raw) return { chip8: {}, gb: {} };
+      if (!raw) return { users: {} };
       const parsed = JSON.parse(raw);
-      return {
-        chip8: parsed.chip8 || {},
-        gb: parsed.gb || {}
-      };
+      if (!parsed.users) {
+        return {
+          users: {
+            guest: {
+              chip8: parsed.chip8 || {},
+              gb: parsed.gb || {}
+            }
+          }
+        };
+      }
+      return parsed;
     } catch {
-      return { chip8: {}, gb: {} };
+      return { users: {} };
     }
   }
 
-  function writeAllStates(states) {
-    localStorage.setItem(STATE_KEY, JSON.stringify(states));
+  function writeRootStatesLocal(root) {
+    localStorage.setItem(STATE_KEY, JSON.stringify(root));
+  }
+
+  function getUserStatesNodeLocal(root) {
+    if (!root.users) root.users = {};
+    const user = currentUser || "guest";
+    if (!root.users[user]) {
+      root.users[user] = { chip8: {}, gb: {} };
+    }
+    return root.users[user];
+  }
+
+  function saveStateLocal(slot) {
+    let root = getRootStatesLocal();
+    const userNode = getUserStatesNodeLocal(root);
+    userNode.chip8[slot] = chip8.serialize();
+    writeRootStatesLocal(root);
+    topStatus.textContent =
+      `Saved CHIP-8 state to slot ${slot} for user "${currentUser}" (local).`;
+  }
+
+  function loadStateLocal(slot) {
+    let root = getRootStatesLocal();
+    const userNode = getUserStatesNodeLocal(root);
+    const state = userNode.chip8[slot];
+    if (!state) {
+      topStatus.textContent =
+        `No CHIP-8 state in slot ${slot} for user "${currentUser}" (local).`;
+      return;
+    }
+    chip8.deserialize(state);
+    drawChip8();
+    topStatus.textContent =
+      `Loaded CHIP-8 state from slot ${slot} for user "${currentUser}" (local).`;
+  }
+
+  async function saveStateCloud(slot) {
+    if (!supabase || currentUser === "guest") {
+      return saveStateLocal(slot);
+    }
+    const serialized = chip8.serialize();
+    const payload = {
+      user_key: currentUser,
+      slot: parseInt(slot, 10),
+      state_json: JSON.stringify(serialized)
+    };
+    try {
+      const { error } = await supabase
+        .from("chip8_states")
+        .upsert(payload, { onConflict: "user_key,slot" });
+      if (error) {
+        console.warn("Cloud CHIP-8 save failed:", error);
+        saveStateLocal(slot);
+        topStatus.textContent =
+          `Cloud save failed, saved locally instead (slot ${slot}).`;
+      } else {
+        topStatus.textContent =
+          `Saved CHIP-8 state to slot ${slot} in cloud for "${currentUser}".`;
+      }
+    } catch (e) {
+      console.warn("Cloud CHIP-8 save exception:", e);
+      saveStateLocal(slot);
+      topStatus.textContent =
+        `Cloud save failed (exception), saved locally instead (slot ${slot}).`;
+    }
+  }
+
+  async function loadStateCloud(slot) {
+    if (!supabase || currentUser === "guest") {
+      return loadStateLocal(slot);
+    }
+    try {
+      const { data, error } = await supabase
+        .from("chip8_states")
+        .select("state_json")
+        .eq("user_key", currentUser)
+        .eq("slot", parseInt(slot, 10));
+
+      if (error) {
+        console.warn("Cloud CHIP-8 load failed:", error);
+        loadStateLocal(slot);
+        topStatus.textContent =
+          `Cloud load failed, tried local (slot ${slot}).`;
+        return;
+      }
+      if (!data || data.length === 0) {
+        topStatus.textContent =
+          `No cloud CHIP-8 state in slot ${slot} for "${currentUser}".`;
+        return;
+      }
+      const state = JSON.parse(data[0].state_json);
+      chip8.deserialize(state);
+      drawChip8();
+      topStatus.textContent =
+        `Loaded CHIP-8 state from cloud slot ${slot} for "${currentUser}".`;
+    } catch (e) {
+      console.warn("Cloud CHIP-8 load exception:", e);
+      loadStateLocal(slot);
+      topStatus.textContent =
+        `Cloud load failed (exception), tried local (slot ${slot}).`;
+    }
   }
 
   function saveState() {
     const slot = stateSlotSelect.value;
-    const states = getAllStates();
-
     if (currentSystem === "chip8") {
-      states.chip8[slot] = chip8.serialize();
-      writeAllStates(states);
-      topStatus.textContent = "Saved CHIP-8 state to slot " + slot;
+      if (supabase && currentUser !== "guest") {
+        saveStateCloud(slot);
+      } else {
+        saveStateLocal(slot);
+      }
     } else if (currentSystem === "gb") {
       topStatus.textContent =
         "GB save states not supported yet (only in-game SRAM saves).";
@@ -564,22 +896,137 @@ function setupEmulator() {
 
   function loadState() {
     const slot = stateSlotSelect.value;
-    const states = getAllStates();
-
     if (currentSystem === "chip8") {
-      const state = states.chip8[slot];
-      if (!state) {
-        topStatus.textContent = "No CHIP-8 state in slot " + slot;
-        return;
+      if (supabase && currentUser !== "guest") {
+        loadStateCloud(slot);
+      } else {
+        loadStateLocal(slot);
       }
-      chip8.deserialize(state);
-      drawChip8();
-      topStatus.textContent = "Loaded CHIP-8 state from slot " + slot;
     } else if (currentSystem === "gb") {
       topStatus.textContent =
         "GB save states not supported yet (only in-game SRAM saves).";
     }
   }
+
+  // ============================
+  // GB CORE (INIT + LOAD)
+  // ============================
+  async function createGbAndLoad(buffer, romName) {
+    gb = new Gameboy();
+    gb.onFrameFinished((imageData) => {
+      canvas.width = 160;
+      canvas.height = 144;
+      ctx.putImageData(imageData, 0, 0);
+    });
+    attachGbSramPersistence();
+
+    try {
+      gb.loadGame(buffer);
+    } catch (err) {
+      console.error("Failed to load GB ROM:", err);
+      gbHasRom = false;
+      topStatus.textContent =
+        "Failed to load this GB ROM. It may be unsupported by this emulator core.";
+      return;
+    }
+
+    gbHasRom = true;
+    lastGbRomBuffer = buffer.slice(0);
+    lastGbRomFilename = romName || "GB ROM";
+
+    await loadGbSramIfPresent();
+
+    try {
+      gb.apu.enableSound();
+      gbAudioEnabled = true;
+    } catch (err) {
+      console.warn("GB audio may require HTTPS + COOP/COEP headers.", err);
+    }
+
+    gb.run();
+
+    btnRun.disabled = false;
+    btnReset.disabled = true;
+  }
+
+  // ============================
+  // GB SAVE EXPORT / IMPORT
+  // ============================
+  btnGbExport.addEventListener("click", () => {
+    if (currentSystem !== "gb" || !gb || !gbHasRom) {
+      topStatus.textContent = "Load a GB ROM before exporting save.";
+      return;
+    }
+    const sram = gb.getCartridgeSaveRam();
+    if (!sram) {
+      topStatus.textContent = "This game may not use SRAM (no save to export).";
+      return;
+    }
+    const blob = new Blob([sram], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const title = gb.cartridge?.title || "gb-save";
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${title}-${currentUser}.sav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    topStatus.textContent =
+      `Exported save for "${title}" (user "${currentUser}").`;
+  });
+
+  btnGbImport.addEventListener("click", () => {
+    if (currentSystem !== "gb" || !gb || !gbHasRom) {
+      topStatus.textContent = "Load a GB ROM before importing save.";
+      return;
+    }
+    gbImportInput.click();
+  });
+
+  gbImportInput.addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const buffer = reader.result;
+      gb.setCartridgeSaveRam(buffer);
+
+      const key = getGbSramKey();
+      if (key) {
+        const encoded = arrayBufferToBase64(buffer);
+        localStorage.setItem(key, encoded);
+
+        // Cloud sync for imported save
+        if (supabase && currentUser !== "guest" && gb && gb.cartridge) {
+          const title = gb.cartridge.title;
+          (async () => {
+            try {
+              await supabase
+                .from("gb_saves")
+                .upsert(
+                  {
+                    user_key: currentUser,
+                    game_title: title,
+                    sram_base64: encoded
+                  },
+                  { onConflict: "user_key,game_title" }
+                );
+            } catch (e2) {
+              console.warn("Cloud GB save import upsert failed:", e2);
+            }
+          })();
+        }
+      }
+
+      topStatus.textContent =
+        `Imported GB save from "${file.name}" into user "${currentUser}".`;
+    };
+    reader.readAsArrayBuffer(file);
+
+    gbImportInput.value = "";
+  });
 
   // ============================
   // EVENT HANDLERS
@@ -594,6 +1041,7 @@ function setupEmulator() {
     if (currentSystem === "chip8") {
       gbNote.style.display = "none";
       kbdHint.style.display = "block";
+      gbSaveRow.style.display = "none";
       romInput.accept = ".ch8,.rom,.bin";
       btnPause.disabled = true;
       btnReset.disabled = true;
@@ -601,6 +1049,7 @@ function setupEmulator() {
     } else {
       gbNote.style.display = "block";
       kbdHint.style.display = "none";
+      gbSaveRow.style.display = "flex";
       romInput.accept = ".gb,.gbc";
       btnPause.disabled = true; // pause/reset limited for GB
       btnReset.disabled = true;
@@ -624,37 +1073,10 @@ function setupEmulator() {
         btnReset.disabled = false;
         topStatus.textContent = "CHIP-8 ROM loaded: " + file.name;
       } else if (currentSystem === "gb") {
-        if (!gb) {
-          gb = new Gameboy();
-          // Frame callback: draw GB to canvas
-          gb.onFrameFinished((imageData) => {
-            // Logical size is always 160x144, CSS handles scale
-            canvas.width = 160;
-            canvas.height = 144;
-            ctx.putImageData(imageData, 0, 0);
-          });
-          attachGbSramPersistence();
+        await createGbAndLoad(buffer, file.name);
+        if (gbHasRom) {
+          topStatus.textContent = "GB ROM running: " + file.name;
         }
-
-        gb.loadGame(buffer);
-        gbHasRom = true;
-
-        // Try to load SRAM for this cartridge from localStorage
-        await loadGbSramIfPresent();
-
-        // Enable audio once user interacts (Run button will also trigger)
-        try {
-          gb.apu.enableSound();
-          gbAudioEnabled = true;
-        } catch (err) {
-          console.warn("GB audio may require HTTPS + COOP/COEP headers.", err);
-        }
-
-        gb.run();
-
-        btnRun.disabled = false; // will start outer status loop if not running
-        btnReset.disabled = true; // no clean reset
-        topStatus.textContent = "GB ROM running: " + file.name;
       }
     };
     reader.readAsArrayBuffer(file);
@@ -685,8 +1107,8 @@ function setupEmulator() {
       "FPS: ~60 | Cycles/frame: " + cyclesPerFrame;
   });
 
-  btnSaveState.addEventListener("click", saveState);
-  btnLoadState.addEventListener("click", loadState);
+  btnSaveState.addEventListener("click", () => saveState());
+  btnLoadState.addEventListener("click", () => loadState());
 
   btnMute.addEventListener("click", () => {
     globalMuted = !globalMuted;
@@ -736,9 +1158,17 @@ function setupEmulator() {
   });
 
   // Initial setup
+  loadAuth();
+  gbSaveRow.style.display = "none"; // CHIP-8 default
   applyScale();
   applyShaderPreset();
   drawChip8();
+
+  window.addEventListener("resize", () => {
+    if (scaleSelect.value === "auto") {
+      applyScale();
+    }
+  });
 }
 
 // Run setup

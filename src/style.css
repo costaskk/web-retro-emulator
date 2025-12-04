@@ -123,7 +123,7 @@ main {
   box-shadow:
     0 0 40px rgba(0,0,0,0.9),
     0 0 0 1px rgba(255,255,255,0.03);
-  max-width: 100%;           /* NEW: don’t overflow panel */
+  max-width: 100%;
 }
 
 #screen-wrapper::before {
@@ -183,8 +183,8 @@ main {
   background: #000;
   z-index: 1;
   position: relative;
-  max-width: 100%;           /* NEW */
-  height: auto;              /* NEW */
+  max-width: 100%;
+  height: auto;
 }
 
 .kbd-hint {
@@ -217,7 +217,9 @@ label {
 select,
 button,
 input[type="file"],
-input[type="color"] {
+input[type="color"],
+input[type="text"],
+input[type="password"] {
   background: #1b1b1b;
   color: var(--text-main);
   border-radius: 9px;
@@ -282,6 +284,11 @@ button:disabled {
   background: rgba(0,0,0,0.5);
 }
 
+.small-pill {
+  font-size: 0.72rem;
+  padding: 0.18rem 0.5rem;
+}
+
 footer {
   padding: 0.7rem 1.4rem;
   font-size: 0.78rem;
@@ -296,4 +303,16 @@ footer {
   color: var(--text-muted);
   margin-top: 0.5rem;
   line-height: 1.4;
+}
+
+/* GB-only row (shown only in GB mode) */
+.gb-only {
+  display: none;
+}
+
+/* Auth row layout */
+.auth-row input[type="text"],
+.auth-row input[type="password"] {
+  flex: 1;
+  min-width: 0;
 }
